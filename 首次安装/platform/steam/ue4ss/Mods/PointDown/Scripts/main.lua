@@ -1,10 +1,11 @@
 -- Native AnimSequence test candidate. No helper meshes or LeaderPose changes.
 local U=require('UEHelpers')
-local VERSION='0.5.4'
+local VERSION='0.5.5'
 local TURN_RATE=360 -- degrees per second, shortest arc, no instantaneous snap
 local ASSET='/HuaShira/PointDownMod/PD_PointDown_V3.PD_PointDown_V3'
 local state=nil
-local queued=false
+local playRequested=false
+local cancelRequested=false
 local function log(s) print('[PointDownNative] '..tostring(s)..'\n') end
 local function valid(v) local ok,r=pcall(function() return v:IsValid() end);return ok and r end
 local function time(p) return U.GetGameplayStatics():GetTimeSeconds(p) end
@@ -51,8 +52,9 @@ local function finish(why)
  restore(function() if s.rotationChanged and valid(s.move) then s.move.bOrientRotationToMovement=s.orient;s.move.bUseControllerDesiredRotation=s.desired end end)
  restore(function() if s.rotationChanged and valid(s.pawn) then s.pawn.bUseControllerRotationYaw=s.controllerYaw end end)
  restore(function() if s.inputLocked and valid(s.pc) and valid(s.pawn) then
-  -- Do not undo a new game's own move-input suppression during a cutscene.
-  if not s.pc:IsMoveInputIgnored() then s.pawn:EnableInput(s.pc);s.pc:EnableInput(s.pc) end
+  -- Undo only our DisableInput calls. The game's separate ignore-input flags
+  -- remain owned by the game, including during cutscenes.
+  s.pawn:EnableInput(s.pc);s.pc:EnableInput(s.pc)
  end end)
  log('RESTORE '..why..(#errors>0 and (' ERRORS '..table.concat(errors,' | ')) or ''))
 end
@@ -97,6 +99,10 @@ local function start()
  s.pitchMax=valid(camera) and camera.ViewPitchMax or 80
  log('LOOK calibrated degrees/raw-unit X='..gx..' Y='..gy)
  state=s
+ -- Independent one-shot fallback; stale timers cannot end a later gesture.
+ ExecuteInGameThreadWithDelay(6500,function()
+  if state==s then finish('watchdog timeout') end
+ end)
  -- Block gameplay input at BOTH Pawn and Controller, not only movement.
  -- PlayerInput raw axis state remains available. Forward calibrated mouse look;
  -- keep native gameplay bindings disabled to prevent attacks/dodges moving the pawn.
@@ -140,7 +146,25 @@ local function tick()
  end
 end
 local function guarded(f) local ok,e=xpcall(f,debug.traceback);if not ok then log('ERROR '..tostring(e));finish('error') end end
-RegisterKeyBind(Key.O,function() ExecuteInGameThread(function() guarded(start) end) end)
-RegisterKeyBind(Key.BACKSPACE,function() ExecuteInGameThread(function() finish('cancelled') end) end)
-LoopAsync(5,function() if not queued then queued=true;ExecuteInGameThread(function() guarded(state and tick or observe);queued=false end) end;return false end)
+if not EngineTickAvailable or type(LoopInGameThreadAfterFrames)~='function' or type(ExecuteInGameThreadWithDelay)~='function' then
+ log('DISABLED: required game-thread timer APIs unavailable; no input will be locked.')
+ return
+end
+-- Key callbacks only enqueue intent. All regular UObject work stays in a
+-- persistent game-thread loop, avoiding LoopAsync -> ExecuteInGameThread races.
+RegisterKeyBind(Key.O,function() playRequested=true end)
+RegisterKeyBind(Key.BACKSPACE,function()
+ cancelRequested=true
+ -- Emergency restore uses the separate ProcessEvent queue, not EngineTick.
+ if ProcessEventAvailable and EGameThreadMethod then
+  pcall(ExecuteInGameThread,function() guarded(function() finish('cancelled') end) end,EGameThreadMethod.ProcessEvent)
+ end
+end)
+LoopInGameThreadAfterFrames(1,function()
+ guarded(function()
+  if cancelRequested then cancelRequested=false;playRequested=false;finish('cancelled') end
+  if playRequested then playRequested=false;start() end
+  if state then tick() else observe() end
+ end)
+end)
 log('Candidate '..VERSION..' loaded. O=play, WASD=turn, Backspace=cancel. Game validation pending.')
